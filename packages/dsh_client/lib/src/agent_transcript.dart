@@ -299,6 +299,24 @@ class AgentTranscript {
 
   bool get running => status == 'running' || status == 'requires-action';
 
+  /// The Host says no turn is running any more, but the log on screen still
+  /// is (an end event went missing on the way): close the open turn and go
+  /// back to rest, without inventing any notice.
+  void settleRunning({String endKind = 'completed'}) {
+    if (status == 'running' || status == 'requires-action') status = 'idle';
+    _openTurn = null;
+    for (final key in _attemptRow.values.toList()) {
+      final item = _items[key];
+      if (item is AssistantChatItem && item.streaming) {
+        _put(key, _assistant(item, streaming: false, interrupted: true));
+      }
+    }
+    final now = DateTime.now();
+    for (final turn in _turns.values) {
+      if (turn.end == null) turn.close(++_cursor, now, TurnEndReason(endKind));
+    }
+  }
+
   /// Whether the backend has taken this input (by its client message id): as
   /// a user message, or claimed without one (Codex's local `/diff`, `/usage`).
   bool recorded(String clientMessageId) => _userIds.contains(clientMessageId) || _claimed.contains(clientMessageId);

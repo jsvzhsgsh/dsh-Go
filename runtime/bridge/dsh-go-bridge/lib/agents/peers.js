@@ -221,8 +221,13 @@ export class Peers {
   took(key, id) {
     const party = this.#parties.get(key);
     if (party?.delivery?.id !== id) return;
-    if (party.turn) Object.assign(party.turn, { ctx: party.delivery.ctx, wakes: party.delivery.wakes }); else party.next = party.delivery;
+    const delivery = party.delivery;
+    if (party.turn) {
+      party.turn.ctx ??= delivery.ctx;
+      party.turn.wakes.push(...delivery.wakes);
+    } else party.next = delivery;
     party.delivery = undefined;
+    if (party.turn) this.#deliver(party);
   }
 
   /** A queued delivery the driver dropped before it ran (e.g. ACP queue discarded on interrupt). */
@@ -542,7 +547,12 @@ export class Peers {
   /** Wake an idle agent for one thing: an ask, or the answers to what it had put aside. */
   #deliver(party) {
     const driver = this.#driver(party.key);
-    if (!driver || party.turn || party.next || party.delivery) return;
+    if (!driver || party.next || party.delivery) return;
+    if (party.turn) return this.#steer(party, driver);
+    if (!driver.idle(party.key)) {
+      party.turn ??= { ctx: undefined, wakes: [], text: '', held: [], heard: Date.now() };
+      return this.#steer(party, driver);
+    }
     party.inbox = party.inbox.filter(item => !item.stale?.() && (item.kind !== 'reply' || !isAsk(item.ask.ctx) || open(item.ask.ctx)));
     const first = party.inbox.find(item => item.kind !== 'note' && this.#replyReady(party, item));
     if (party.parked) {
@@ -560,7 +570,6 @@ export class Peers {
         return;
       }
     }
-    if (!driver.idle(party.key)) return;
     if (!first) { driver.unclaim?.(party.key); if (!this.expects(party.key)) this.rooms?.rested(party.key); return; }
     const ctx = first.kind === 'ask' ? first.ask : first.kind === 'wake' ? first.ctx : first.ask.ctx, parts = [], wakes = [], undo = [];
     party.inbox = party.inbox.filter(item => {
@@ -586,6 +595,64 @@ export class Peers {
     delivery.fail = fail;
     // Pictures that came with a wake go on as images; a driver whose agent cannot see them leaves them to the paths in the words.
     driver.deliver(party.key, delivery.id, parts.join('\n\n'), wakes.flatMap(wake => wake.images ?? [])).then(({ accepted, reason }) => {
+      if (!accepted) fail(reason ?? 'it was refused');
+      else if (undo.length > 0 || wakes.length > 0) this.rooms?.delivered?.(party.key);
+    }, error => fail(error.message));
+  }
+
+  /**
+   * Steer what has arrived into a running turn: direct messages (@ mentions),
+   * asks, notes and replies join the next step instead of waiting for its end.
+   * Drivers without in-turn steering keep the old queue-until-idle behavior.
+   */
+  #steer(party, driver) {
+    if (typeof driver.steer !== 'function') return;
+    party.inbox = party.inbox.filter(item => !item.stale?.() && (item.kind !== 'reply' || !isAsk(item.ask.ctx) || open(item.ask.ctx)));
+    const steerable = item => item.kind === 'note' || item.kind === 'ask' || item.kind === 'reply'
+      || (item.kind === 'wake' && (item.direct !== undefined || item.steer === true));
+    if (!party.inbox.some(steerable)) return;
+    const { turn } = party, active = turn.held.findLast(open) ?? turn.ctx;
+    const parts = [], wakes = [], undo = [], steerHeld = [];
+    party.inbox = party.inbox.filter(item => {
+      if (item.kind === 'note') { parts.push(this.#noted(item)); return false; }
+      if (item.kind === 'wake' && (item.direct !== undefined || item.steer === true)) {
+        wakes.push(item);
+        parts.push(words(item, undo));
+        return false;
+      }
+      if (item.kind === 'reply' && (item.ask.ctx === active || item.ask.ctx === turn.ctx)) {
+        parts.push(this.#answered(item.ask));
+        return false;
+      }
+      if (item.kind === 'ask') {
+        turn.held.push(item.ask);
+        steerHeld.push(item.ask);
+        parts.push(this.#asked(item.ask, 'While you work, another agent asks:'));
+        return false;
+      }
+      return true;
+    });
+    if (parts.length === 0) return;
+    if (wakes.length === 0) {
+      const news = this.rooms?.news(party.key, undo);
+      if (news) parts.push(news);
+    }
+    const delivery = party.delivery = { id: `peer-${++this.#delivered}-${Date.now().toString(36)}`, ctx: turn.ctx, wakes, fail: undefined };
+    const fail = reason => {
+      if (party.delivery !== delivery) return;
+      party.delivery = undefined;
+      for (const ask of steerHeld) {
+        const at = turn.held.indexOf(ask);
+        if (at >= 0) turn.held.splice(at, 1);
+        if (open(ask)) this.#settle(ask, 'failed', reason);
+      }
+      for (let i = undo.length - 1; i >= 0; i--) undo[i]();
+      this.#logger?.warn?.(`peers: ${party.key} did not take a steer (${reason})`);
+      for (const wake of wakes) this.rooms?.refused(party.key, wake, reason);
+      this.#deliver(party);
+    };
+    delivery.fail = fail;
+    driver.steer(party.key, delivery.id, parts.join('\n\n'), wakes.flatMap(wake => wake.images ?? [])).then(({ accepted, reason }) => {
       if (!accepted) fail(reason ?? 'it was refused');
       else if (undo.length > 0 || wakes.length > 0) this.rooms?.delivered?.(party.key);
     }, error => fail(error.message));

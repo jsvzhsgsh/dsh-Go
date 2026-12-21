@@ -489,6 +489,15 @@ class AgentChatController extends Notifier<AgentChatView> {
 
   /// The running turn as last seen: what 停止 names.
   AgentTurnTarget? _turn;
+
+  /// The last time the Host said anything for the conversation on screen,
+  /// whether it names its running turn at all (older Hosts don't), and the
+  /// check that asks it again when the screen looks busy but nothing arrives.
+  int _lastFromHost = 0;
+  var _hostTracksTurn = false;
+  Timer? _watchdog;
+  var _resyncing = false;
+  static const _resyncAfter = Duration(seconds: 15);
   late HostRef _host;
   late String _backend;
   late AgentTranscriptCache _cache;
@@ -545,9 +554,28 @@ class AgentChatController extends Notifier<AgentChatView> {
     final channel = connection.client.openAgentChannel();
     _channel = channel;
     _pushes = channel.pushes.listen(_onPush);
-    final lifecycle = AppLifecycleListener(onResume: () => unawaited(_reattach()), onPause: _park);
+    _lastFromHost = DateTime.now().millisecondsSinceEpoch;
+    _hostTracksTurn = false;
+    _resyncing = false;
+    final lifecycle = AppLifecycleListener(
+      onResume: () {
+        unawaited(_reattach().then((ok) {
+          if (ok && ref.mounted && state.running && !_resyncing) unawaited(_resync());
+        }));
+      },
+      onPause: _park,
+    );
+    // A turn the screen says runs but the Host has gone quiet about: ask the
+    // Host again, so a lost end event cannot leave it busy for good.
+    _watchdog?.cancel();
+    _watchdog = Timer.periodic(const Duration(seconds: 5), (_) {
+      if (!ref.mounted || _resyncing || !state.connected || state.session == null || !state.running) return;
+      if (DateTime.now().millisecondsSinceEpoch - _lastFromHost < _resyncAfter.inMilliseconds) return;
+      unawaited(_resync());
+    });
     ref.onDispose(() {
       lifecycle.dispose();
+      _watchdog?.cancel();
       _retryTimer?.cancel();
       _cancelFlush();
       _save();
@@ -580,6 +608,8 @@ class AgentChatController extends Notifier<AgentChatView> {
     _again = null;
     _pendingMode = null;
     _commandsRevision = 0;
+    _hostTracksTurn = false;
+    _lastFromHost = DateTime.now().millisecondsSinceEpoch;
   }
 
   /// A new chat.
@@ -868,6 +898,8 @@ class AgentChatController extends Notifier<AgentChatView> {
   void _adopt(AgentAttachment attachment) {
     final session = attachment.session;
     _turn = session.turn;
+    _lastFromHost = DateTime.now().millisecondsSinceEpoch;
+    if (session.turn != null) _hostTracksTurn = true;
     // The log already on screen (kept from last time) changes nothing there,
     // and is in the cache as it is.
     if (_touched || _key != session.key || !_sameLog(_events, attachment.events)) {
@@ -884,6 +916,13 @@ class AgentChatController extends Notifier<AgentChatView> {
     _commandsRevision = _transcript.commandsRevision;
     if (attachment.capabilities.mode case final mode?) _transcript.mode = mode;
     _transcript.syntheticBypass = attachment.capabilities.syntheticBypass;
+    // The Host's session says no turn runs, while the log it sent still ends
+    // in one: the end event never reached this log. Settle, don't stay busy.
+    final hostIdle = session.turn == null && session.status != 'running' && session.status != 'requires-action';
+    if (hostIdle && _transcript.running && (_hostTracksTurn || session.status == 'idle' || session.status == 'disposed')) {
+      _transcript.settleRunning();
+      _touched = true;
+    }
     _settlePending();
     state = _view(session: session, saved: null, capabilities: attachment.capabilities, connected: true);
     unawaited(_remember(_conversationOf(session)));
@@ -1012,6 +1051,26 @@ class AgentChatController extends Notifier<AgentChatView> {
     });
   }
 
+  /// Asks the Host for the conversation's session again and adopts what it
+  /// says now, without waking it. For a screen that says a turn runs while
+  /// no event has come for a while: a lost end event must not keep it busy.
+  Future<void> _resync() async {
+    if (_resyncing || _attaching != null) return;
+    final channel = _channel;
+    final session = state.session;
+    if (channel == null || session == null) return;
+    final shown = _conversationOf(session);
+    _resyncing = true;
+    try {
+      await _open(shown, _generation, wake: _Wake.never);
+    } catch (_) {
+      // The next check tries again.
+    } finally {
+      _resyncing = false;
+      _lastFromHost = DateTime.now().millisecondsSinceEpoch;
+    }
+  }
+
   /// Whether the conversation is attached again where it runs (or there is
   /// none to attach): after the socket dropped, or the app was away. It is
   /// not woken for this: where it no longer runs, it sleeps.
@@ -1062,6 +1121,8 @@ class AgentChatController extends Notifier<AgentChatView> {
       case AgentEventsPush(:final key, :final events, :final turn, :final reset) when key == state.session?.key:
         final wasRunning = _transcript.running;
         _turn = turn;
+        _lastFromHost = DateTime.now().millisecondsSinceEpoch;
+        if (turn != null) _hostTracksTurn = true;
         if (reset) {
           _transcript.reset(events);
           _touched = false;
@@ -1071,6 +1132,12 @@ class AgentChatController extends Notifier<AgentChatView> {
         } else {
           _transcript.apply(events);
           _events.addAll(events);
+        }
+        // The Host reports no running turn: an end event missed on the way
+        // must not leave the screen busy (only once the Host names turns).
+        if (_hostTracksTurn && turn == null && _transcript.running) {
+          _transcript.settleRunning();
+          _touched = true;
         }
         _unsaved = true;
         final hadPending = _pending != null;

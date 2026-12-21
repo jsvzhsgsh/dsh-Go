@@ -153,12 +153,13 @@ export class HooksRuntime {
       return;
     }
     if (event.type === "turn/end") {
-      const rawReason = event.data?.reason ?? event.data?.status;
+      const rawReason = event.data?.reason?.kind ?? event.data?.reason ?? event.data?.status;
       const reason = rawReason === "stopped" || rawReason === "interrupted" ? "stopped"
         : rawReason === "failed" || rawReason === "error" ? "failed"
         : rawReason === "refused" ? "refused" : "completed";
       const scope = { sessionId, backend: "dsh" };
-      if (typeof event.turn === "string" || typeof event.turn === "number") scope.turnId = String(event.turn);
+      const turnId = event.data?.turn ?? event.turn;
+      if (typeof turnId === "string" || typeof turnId === "number") scope.turnId = String(turnId);
       const usage = isPlainObject(event.data?.usage) ? {
         ...(typeof event.data.usage.inputTokens === "number" ? { inputTokens: event.data.usage.inputTokens } : {}),
         ...(typeof event.data.usage.outputTokens === "number" ? { outputTokens: event.data.usage.outputTokens } : {}),
@@ -168,12 +169,22 @@ export class HooksRuntime {
     }
     if (event.type === "tool/result") {
       if (event.data?.isSurfaceReplacement === true) return;
-      const callId = event.data?.callId ?? event.data?.id;
+      // DSH 的 tool/result：callId 在 event.data.message.toolCallId（或 .source.callId），
+      // 不在 event.data 顶层；turn 在 event.data.turn。2026-12-21 修复：
+      // 之前取不到 callId/turnId，agent.toolDone 没有 scope.callId，App 的「正在进行」卡片
+      // 永远对不上完成事件，只能重启才消失。
+      const message = event.data?.message;
+      const callId = event.data?.callId ?? event.data?.id ?? message?.toolCallId ?? message?.source?.callId;
       const toolName = typeof event.data?.name === "string" ? event.data.name : (typeof callId === "string" ? this.toolNames.get(callId) : undefined) ?? "unknown";
       const scope = { sessionId, backend: "dsh" };
       if (typeof callId === "string" && callId.length > 0 && callId.length <= 256) scope.callId = callId;
-      if (typeof event.turn === "string" || typeof event.turn === "number") scope.turnId = String(event.turn);
-      this.emitEvent("agent.toolDone", { scope, toolName: cleanLine(toolName).slice(0, 64), isError: event.data?.isError === true });
+      const turnId = event.data?.turn ?? event.turn;
+      if (typeof turnId === "string" || typeof turnId === "number") scope.turnId = String(turnId);
+      this.emitEvent("agent.toolDone", {
+        scope,
+        toolName: cleanLine(toolName).slice(0, 64),
+        isError: event.data?.isError === true || message?.isError === true,
+      });
     }
   }
 

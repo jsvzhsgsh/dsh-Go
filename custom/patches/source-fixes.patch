@@ -1,0 +1,475 @@
+diff --git a/app/lib/state/agent_backend_state.dart b/app/lib/state/agent_backend_state.dart
+index 3a674ad..074adfb 100644
+--- a/app/lib/state/agent_backend_state.dart
++++ b/app/lib/state/agent_backend_state.dart
+@@ -489,6 +489,15 @@ class AgentChatController extends Notifier<AgentChatView> {
+ 
+   /// The running turn as last seen: what 停止 names.
+   AgentTurnTarget? _turn;
++
++  /// The last time the Host said anything for the conversation on screen,
++  /// whether it names its running turn at all (older Hosts don't), and the
++  /// check that asks it again when the screen looks busy but nothing arrives.
++  int _lastFromHost = 0;
++  var _hostTracksTurn = false;
++  Timer? _watchdog;
++  var _resyncing = false;
++  static const _resyncAfter = Duration(seconds: 15);
+   late HostRef _host;
+   late String _backend;
+   late AgentTranscriptCache _cache;
+@@ -545,9 +554,28 @@ class AgentChatController extends Notifier<AgentChatView> {
+     final channel = connection.client.openAgentChannel();
+     _channel = channel;
+     _pushes = channel.pushes.listen(_onPush);
+-    final lifecycle = AppLifecycleListener(onResume: () => unawaited(_reattach()), onPause: _park);
++    _lastFromHost = DateTime.now().millisecondsSinceEpoch;
++    _hostTracksTurn = false;
++    _resyncing = false;
++    final lifecycle = AppLifecycleListener(
++      onResume: () {
++        unawaited(_reattach().then((ok) {
++          if (ok && ref.mounted && state.running && !_resyncing) unawaited(_resync());
++        }));
++      },
++      onPause: _park,
++    );
++    // A turn the screen says runs but the Host has gone quiet about: ask the
++    // Host again, so a lost end event cannot leave it busy for good.
++    _watchdog?.cancel();
++    _watchdog = Timer.periodic(const Duration(seconds: 5), (_) {
++      if (!ref.mounted || _resyncing || !state.connected || state.session == null || !state.running) return;
++      if (DateTime.now().millisecondsSinceEpoch - _lastFromHost < _resyncAfter.inMilliseconds) return;
++      unawaited(_resync());
++    });
+     ref.onDispose(() {
+       lifecycle.dispose();
++      _watchdog?.cancel();
+       _retryTimer?.cancel();
+       _cancelFlush();
+       _save();
+@@ -580,6 +608,8 @@ class AgentChatController extends Notifier<AgentChatView> {
+     _again = null;
+     _pendingMode = null;
+     _commandsRevision = 0;
++    _hostTracksTurn = false;
++    _lastFromHost = DateTime.now().millisecondsSinceEpoch;
+   }
+ 
+   /// A new chat.
+@@ -868,6 +898,8 @@ class AgentChatController extends Notifier<AgentChatView> {
+   void _adopt(AgentAttachment attachment) {
+     final session = attachment.session;
+     _turn = session.turn;
++    _lastFromHost = DateTime.now().millisecondsSinceEpoch;
++    if (session.turn != null) _hostTracksTurn = true;
+     // The log already on screen (kept from last time) changes nothing there,
+     // and is in the cache as it is.
+     if (_touched || _key != session.key || !_sameLog(_events, attachment.events)) {
+@@ -884,6 +916,13 @@ class AgentChatController extends Notifier<AgentChatView> {
+     _commandsRevision = _transcript.commandsRevision;
+     if (attachment.capabilities.mode case final mode?) _transcript.mode = mode;
+     _transcript.syntheticBypass = attachment.capabilities.syntheticBypass;
++    // The Host's session says no turn runs, while the log it sent still ends
++    // in one: the end event never reached this log. Settle, don't stay busy.
++    final hostIdle = session.turn == null && session.status != 'running' && session.status != 'requires-action';
++    if (hostIdle && _transcript.running && (_hostTracksTurn || session.status == 'idle' || session.status == 'disposed')) {
++      _transcript.settleRunning();
++      _touched = true;
++    }
+     _settlePending();
+     state = _view(session: session, saved: null, capabilities: attachment.capabilities, connected: true);
+     unawaited(_remember(_conversationOf(session)));
+@@ -1012,6 +1051,26 @@ class AgentChatController extends Notifier<AgentChatView> {
+     });
+   }
+ 
++  /// Asks the Host for the conversation's session again and adopts what it
++  /// says now, without waking it. For a screen that says a turn runs while
++  /// no event has come for a while: a lost end event must not keep it busy.
++  Future<void> _resync() async {
++    if (_resyncing || _attaching != null) return;
++    final channel = _channel;
++    final session = state.session;
++    if (channel == null || session == null) return;
++    final shown = _conversationOf(session);
++    _resyncing = true;
++    try {
++      await _open(shown, _generation, wake: _Wake.never);
++    } catch (_) {
++      // The next check tries again.
++    } finally {
++      _resyncing = false;
++      _lastFromHost = DateTime.now().millisecondsSinceEpoch;
++    }
++  }
++
+   /// Whether the conversation is attached again where it runs (or there is
+   /// none to attach): after the socket dropped, or the app was away. It is
+   /// not woken for this: where it no longer runs, it sleeps.
+@@ -1062,6 +1121,8 @@ class AgentChatController extends Notifier<AgentChatView> {
+       case AgentEventsPush(:final key, :final events, :final turn, :final reset) when key == state.session?.key:
+         final wasRunning = _transcript.running;
+         _turn = turn;
++        _lastFromHost = DateTime.now().millisecondsSinceEpoch;
++        if (turn != null) _hostTracksTurn = true;
+         if (reset) {
+           _transcript.reset(events);
+           _touched = false;
+@@ -1072,6 +1133,12 @@ class AgentChatController extends Notifier<AgentChatView> {
+           _transcript.apply(events);
+           _events.addAll(events);
+         }
++        // The Host reports no running turn: an end event missed on the way
++        // must not leave the screen busy (only once the Host names turns).
++        if (_hostTracksTurn && turn == null && _transcript.running) {
++          _transcript.settleRunning();
++          _touched = true;
++        }
+         _unsaved = true;
+         final hadPending = _pending != null;
+         _settlePending();
+diff --git a/packages/dsh_client/lib/src/agent_transcript.dart b/packages/dsh_client/lib/src/agent_transcript.dart
+index 42d213b..c15b55d 100644
+--- a/packages/dsh_client/lib/src/agent_transcript.dart
++++ b/packages/dsh_client/lib/src/agent_transcript.dart
+@@ -299,6 +299,24 @@ class AgentTranscript {
+ 
+   bool get running => status == 'running' || status == 'requires-action';
+ 
++  /// The Host says no turn is running any more, but the log on screen still
++  /// is (an end event went missing on the way): close the open turn and go
++  /// back to rest, without inventing any notice.
++  void settleRunning({String endKind = 'completed'}) {
++    if (status == 'running' || status == 'requires-action') status = 'idle';
++    _openTurn = null;
++    for (final key in _attemptRow.values.toList()) {
++      final item = _items[key];
++      if (item is AssistantChatItem && item.streaming) {
++        _put(key, _assistant(item, streaming: false, interrupted: true));
++      }
++    }
++    final now = DateTime.now();
++    for (final turn in _turns.values) {
++      if (turn.end == null) turn.close(++_cursor, now, TurnEndReason(endKind));
++    }
++  }
++
+   /// Whether the backend has taken this input (by its client message id): as
+   /// a user message, or claimed without one (Codex's local `/diff`, `/usage`).
+   bool recorded(String clientMessageId) => _userIds.contains(clientMessageId) || _claimed.contains(clientMessageId);
+diff --git a/runtime/bridge/dsh-go-bridge/lib/agents/dsh-peer.js b/runtime/bridge/dsh-go-bridge/lib/agents/dsh-peer.js
+index bd180d4..0ad155f 100644
+--- a/runtime/bridge/dsh-go-bridge/lib/agents/dsh-peer.js
++++ b/runtime/bridge/dsh-go-bridge/lib/agents/dsh-peer.js
+@@ -10,6 +10,19 @@ const keyOf = session => PREFIX + session.id;
+ const CALLS = 8;
+ const textOf = content => (Array.isArray(content) ? content : []).filter(part => part.type === 'text').map(part => part.text).join('');
+ 
++/** Send one peer message to this DSH session as a queued turn or a running-turn steer. */
++async function promptPeer(controller, key, requestId, text, pictures, mode) {
++  const send = content => controller().prompt({
++    requestId, sessionId: key.slice(PREFIX.length), mode, content,
++  }, AbortSignal.timeout(60_000));
++  const words = { type: 'text', text };
++  if (pictures.length === 0) await send([words]);
++  else await send([words, ...pictures.map(({ name, mediaType, bytes }) => ({
++    type: 'image', mediaType, data: bytes.toString('base64'), name,
++  }))]).catch(() => send([words]));
++  return { accepted: true };
++}
++
+ /** `getPeers` may open the hub; `wanted()` says whether there is anybody else to talk to. */
+ export function mountDshPeer(ctx, { getPeers, wanted, skips = () => false, peerDefaults }) {
+   let peers, numbered = 0;
+@@ -182,6 +195,15 @@ export function mountDshPeer(ctx, { getPeers, wanted, skips = () => false, peerD
+     if (!peers?.knows(key)) return;
+     peers.alive(key);
+     switch (event.type) {
++      case 'agent/inbox/spliced': {
++        // An admitted message is spliced before its user/message; a steer canceled
++        // before the next step never gets one, so take it here (same rpcId lookup).
++        for (const message of event.data.inserted ?? []) {
++          const rpcId = message.source?.rpcId;
++          if (rpcId) peers.took(key, rpcId);
++        }
++        return undefined;
++      }
+       case 'turn/start': return peers.started(key);
+       case 'user/message': return event.data.source?.kind === 'user' && event.data.source.rpcId ? peers.took(key, event.data.source.rpcId) : undefined;
+       case 'assistant/message': return peers.said(key, textOf(event.data.message?.content));
+@@ -280,14 +302,9 @@ export function mountDshPeer(ctx, { getPeers, wanted, skips = () => false, peerD
+       return { effort: (agent ? describe(agent).effort : undefined) ?? desiredEfforts.get(key) ?? null };
+     },
+     // Pictures go as image parts. A model that cannot take them refuses the prompt: it is sent again as words,
+-    // which name where the files are.
+-    deliver: async (key, requestId, text, pictures = []) => {
+-      const send = content => controller().prompt({ requestId, sessionId: key.slice(PREFIX.length), mode: 'queue', content }, AbortSignal.timeout(60_000));
+-      const words = { type: 'text', text };
+-      if (pictures.length === 0) await send([words]);
+-      else await send([words, ...pictures.map(({ name, mediaType, bytes }) => ({ type: 'image', mediaType, data: bytes.toString('base64'), name }))]).catch(() => send([words]));
+-      return { accepted: true };
+-    },
++    // which name where the files are. A steer joins the running turn at its next step.
++    deliver: (key, requestId, text, pictures = []) => promptPeer(controller, key, requestId, text, pictures, 'queue'),
++    steer: (key, requestId, text, pictures = []) => promptPeer(controller, key, requestId, text, pictures, 'steer'),
+     stop: key => controller().cancel({ sessionId: key.slice(PREFIX.length) }),
+     // The person's answer to a request that is still held; one that is gone is nothing to complain about.
+     answer: (key, askId, answer) => {
+diff --git a/runtime/bridge/dsh-go-bridge/lib/agents/peers.js b/runtime/bridge/dsh-go-bridge/lib/agents/peers.js
+index 639ff59..8fdbe0e 100644
+--- a/runtime/bridge/dsh-go-bridge/lib/agents/peers.js
++++ b/runtime/bridge/dsh-go-bridge/lib/agents/peers.js
+@@ -221,8 +221,13 @@ export class Peers {
+   took(key, id) {
+     const party = this.#parties.get(key);
+     if (party?.delivery?.id !== id) return;
+-    if (party.turn) Object.assign(party.turn, { ctx: party.delivery.ctx, wakes: party.delivery.wakes }); else party.next = party.delivery;
++    const delivery = party.delivery;
++    if (party.turn) {
++      party.turn.ctx ??= delivery.ctx;
++      party.turn.wakes.push(...delivery.wakes);
++    } else party.next = delivery;
+     party.delivery = undefined;
++    if (party.turn) this.#deliver(party);
+   }
+ 
+   /** A queued delivery the driver dropped before it ran (e.g. ACP queue discarded on interrupt). */
+@@ -542,7 +547,12 @@ export class Peers {
+   /** Wake an idle agent for one thing: an ask, or the answers to what it had put aside. */
+   #deliver(party) {
+     const driver = this.#driver(party.key);
+-    if (!driver || party.turn || party.next || party.delivery) return;
++    if (!driver || party.next || party.delivery) return;
++    if (party.turn) return this.#steer(party, driver);
++    if (!driver.idle(party.key)) {
++      party.turn ??= { ctx: undefined, wakes: [], text: '', held: [], heard: Date.now() };
++      return this.#steer(party, driver);
++    }
+     party.inbox = party.inbox.filter(item => !item.stale?.() && (item.kind !== 'reply' || !isAsk(item.ask.ctx) || open(item.ask.ctx)));
+     const first = party.inbox.find(item => item.kind !== 'note' && this.#replyReady(party, item));
+     if (party.parked) {
+@@ -560,7 +570,6 @@ export class Peers {
+         return;
+       }
+     }
+-    if (!driver.idle(party.key)) return;
+     if (!first) { driver.unclaim?.(party.key); if (!this.expects(party.key)) this.rooms?.rested(party.key); return; }
+     const ctx = first.kind === 'ask' ? first.ask : first.kind === 'wake' ? first.ctx : first.ask.ctx, parts = [], wakes = [], undo = [];
+     party.inbox = party.inbox.filter(item => {
+@@ -591,6 +600,64 @@ export class Peers {
+     }, error => fail(error.message));
+   }
+ 
++  /**
++   * Steer what has arrived into a running turn: direct messages (@ mentions),
++   * asks, notes and replies join the next step instead of waiting for its end.
++   * Drivers without in-turn steering keep the old queue-until-idle behavior.
++   */
++  #steer(party, driver) {
++    if (typeof driver.steer !== 'function') return;
++    party.inbox = party.inbox.filter(item => !item.stale?.() && (item.kind !== 'reply' || !isAsk(item.ask.ctx) || open(item.ask.ctx)));
++    const steerable = item => item.kind === 'note' || item.kind === 'ask' || item.kind === 'reply'
++      || (item.kind === 'wake' && (item.direct !== undefined || item.steer === true));
++    if (!party.inbox.some(steerable)) return;
++    const { turn } = party, active = turn.held.findLast(open) ?? turn.ctx;
++    const parts = [], wakes = [], undo = [], steerHeld = [];
++    party.inbox = party.inbox.filter(item => {
++      if (item.kind === 'note') { parts.push(this.#noted(item)); return false; }
++      if (item.kind === 'wake' && (item.direct !== undefined || item.steer === true)) {
++        wakes.push(item);
++        parts.push(words(item, undo));
++        return false;
++      }
++      if (item.kind === 'reply' && (item.ask.ctx === active || item.ask.ctx === turn.ctx)) {
++        parts.push(this.#answered(item.ask));
++        return false;
++      }
++      if (item.kind === 'ask') {
++        turn.held.push(item.ask);
++        steerHeld.push(item.ask);
++        parts.push(this.#asked(item.ask, 'While you work, another agent asks:'));
++        return false;
++      }
++      return true;
++    });
++    if (parts.length === 0) return;
++    if (wakes.length === 0) {
++      const news = this.rooms?.news(party.key, undo);
++      if (news) parts.push(news);
++    }
++    const delivery = party.delivery = { id: `peer-${++this.#delivered}-${Date.now().toString(36)}`, ctx: turn.ctx, wakes, fail: undefined };
++    const fail = reason => {
++      if (party.delivery !== delivery) return;
++      party.delivery = undefined;
++      for (const ask of steerHeld) {
++        const at = turn.held.indexOf(ask);
++        if (at >= 0) turn.held.splice(at, 1);
++        if (open(ask)) this.#settle(ask, 'failed', reason);
++      }
++      for (let i = undo.length - 1; i >= 0; i--) undo[i]();
++      this.#logger?.warn?.(`peers: ${party.key} did not take a steer (${reason})`);
++      for (const wake of wakes) this.rooms?.refused(party.key, wake, reason);
++      this.#deliver(party);
++    };
++    delivery.fail = fail;
++    driver.steer(party.key, delivery.id, parts.join('\n\n'), wakes.flatMap(wake => wake.images ?? [])).then(({ accepted, reason }) => {
++      if (!accepted) fail(reason ?? 'it was refused');
++      else if (undo.length > 0 || wakes.length > 0) this.rooms?.delivered?.(party.key);
++    }, error => fail(error.message));
++  }
++
+   /** Try again for a session that has come to rest on its own. */
+   rested(key) {
+     const party = this.#parties.get(key);
+diff --git a/runtime/bridge/dsh-go-bridge/lib/agents/remote.js b/runtime/bridge/dsh-go-bridge/lib/agents/remote.js
+index 41cff40..a9fffdb 100644
+--- a/runtime/bridge/dsh-go-bridge/lib/agents/remote.js
++++ b/runtime/bridge/dsh-go-bridge/lib/agents/remote.js
+@@ -124,7 +124,7 @@ export function mountAgentHost(ctx, { hub: injected, skips, getPluginMcpServers,
+     dsh.use(hub.peers);
+     return hub;
+   };
+-  const dsh = mountDshPeer(ctx, { getPeers: () => getHub().peers, peerDefaults: () => getHub().peerDefaults, wanted: () => anyAgentInstalled(dataRoot), skips });
++  const dsh = mountDshPeer(ctx, { getPeers: () => getHub().peers, peerDefaults: () => getHub().peerDefaults, wanted: () => true, skips });
+   ctx.provide(SERVICE, createAgentRemote(ctx, { getHub }));
+   ctx.inject(['typert'], registryCtx => { registryCtx.get('typert').register(AGENT_REMOTE_METADATA); });
+   ctx.effect(() => async () => {
+diff --git a/runtime/bridge/dsh-go-bridge/lib/agents/rooms.js b/runtime/bridge/dsh-go-bridge/lib/agents/rooms.js
+index 5e3f530..5f9b3c9 100644
+--- a/runtime/bridge/dsh-go-bridge/lib/agents/rooms.js
++++ b/runtime/bridge/dsh-go-bridge/lib/agents/rooms.js
+@@ -278,7 +278,17 @@ export class Rooms {
+       const room = this.#room(id);
+       for (const { record, seat, handle, cwd } of list) {
+         if (record) this.#take(room, record);
+-        else if (room.seats.has(seat)) Object.assign(room.seats.get(seat), handle ? { handle, at: cwd } : { handle: undefined, at: undefined });
++        else if (room.seats.has(seat)) {
++          const target = room.seats.get(seat);
++          if (handle) {
++            // A restart forgets which live session holds a seat: keep the persisted handle as its key
++            // so that session's room calls still find the seat before the next room wake re-binds it.
++            Object.assign(target, { handle, at: cwd, lost: false });
++            if (target.node === this.#self && !target.key && this.#peers.describe(handle)) target.key = handle;
++          } else {
++            Object.assign(target, { handle: undefined, at: undefined });
++          }
++        }
+       }
+       if (room.log.deleted) {
+         for (const seat of room.seats.values()) Object.assign(seat, { key: undefined, handle: undefined, at: undefined });
+@@ -721,14 +731,14 @@ export class Rooms {
+         this.#tell(room, seat, id);
+         this.#wake(room, seat, to.length > 0
+           ? `The person says to you in ${this.#address(room)}:\n\n${say}${this.#filesNote(room, files)}\n\nWhat you say last goes back to the person.`
+-          : `The person says to everybody in ${this.#address(room)}:\n\n${say}${this.#filesNote(room, files)}\n\nIf it is for you, act on it, and what you say last goes back to the person. If it is not, say only PASS.`, { reply: true, direct: id, files });
++          : `The person says to everybody in ${this.#address(room)}:\n\n${say}${this.#filesNote(room, files)}\n\nIf it is for you, act on it, and what you say last goes back to the person. If it is not, say only PASS.`, { reply: true, direct: id, files, steer: true });
+       }
+     }
+     if (by !== YOU && say && !kind && to.length > 0) {
+       for (const seat of mine) {
+         if (!to.includes(seat.id) || seat.id === by) continue;
+         this.#tell(room, seat, id);
+-        this.#wake(room, seat, `${by} says to you in ${this.#address(room)}:\n\n${say}\n\nIf it needs an answer, reply in ${this.#address(room)} or send to ${this.#address(room)}/${by}; otherwise say only PASS.`, { direct: id });
++        this.#wake(room, seat, `${by} says to you in ${this.#address(room)}:\n\n${say}\n\nIf it needs an answer, reply in ${this.#address(room)} or send to ${this.#address(room)}/${by}; otherwise say only PASS.`, { direct: id, steer: true });
+       }
+     }
+     if (taskId) {
+@@ -1055,6 +1065,7 @@ export class Rooms {
+         offer: wake.offer,
+         finish: wake.finish,
+         direct: wake.direct,
++        steer: wake.steer === true,
+         files: wake.files,
+         retriedAfresh: true,
+       });
+@@ -1197,7 +1208,7 @@ export class Rooms {
+ 
+   #seatOf(room, key) {
+     if (key?.startsWith(`room/${room.id}/`)) return findSeat(room.seats, key.slice(room.id.length + 6));
+-    return key === undefined ? undefined : [...room.seats.values()].find(seat => seat.key === key);
++    return key === undefined ? undefined : [...room.seats.values()].find(seat => seat.key === key || (seat.key === undefined && seat.handle === key));
+   }
+ 
+   #seatsOf(key, preferredRoom) {
+@@ -1285,7 +1296,7 @@ export class Rooms {
+ 
+   // ── keeping it going ───────────────────────────────────────────────────────
+ 
+-  #wake(room, seat, text, { reply = false, offer, finish, direct, files, retriedAfresh = false } = {}) {
++  #wake(room, seat, text, { reply = false, offer, finish, direct, files, steer = false, retriedAfresh = false } = {}) {
+     if (this.#disposed || room.log.paused || room.log.deleted || !room.seats.has(seat.id)) return;
+     if (room.ctx.spent >= BUDGET) {
+       this.#pause(room, seat.id);
+@@ -1295,7 +1306,7 @@ export class Rooms {
+     room.ctx.spent += 1;
+     const directId = direct ?? seat.direct;
+     if (direct === undefined) seat.direct = undefined;
+-    if (seat.node !== this.#self) return void this.#toHost(room, seat.node, { wake: { seat: seat.id, text, reply, offer, finish } });
++    if (seat.node !== this.#self) return void this.#toHost(room, seat.node, { wake: { seat: seat.id, text, reply, offer, finish, ...(steer ? { steer: true } : {}) } });
+     const { haltSeq } = room;
+     const seatSeq = seat.rebindSeq ?? 0;
+     const halted = () => this.#disposed || room.log.deleted || room.seats.get(seat.id) !== seat || (seat.rebindSeq ?? 0) !== seatSeq || room.haltSeq !== haltSeq || room.log.paused;
+@@ -1336,6 +1347,7 @@ export class Rooms {
+           offer,
+           direct: directId,
+           files,
++          ...(steer ? { steer: true } : {}),
+           retriedAfresh,
+           ...(finish ? { finish } : {}),
+           images,
+@@ -1350,7 +1362,7 @@ export class Rooms {
+           this.#logger?.warn?.(`rooms: ${seat.id} session could not be opened (${error.message}); opening fresh session`);
+           this.#unbind(room, seat, { markLost: true });
+           room.ctx.spent = Math.max(0, room.ctx.spent - 1);
+-          this.#wake(room, seat, text, { reply, offer, finish, direct: directId, files, retriedAfresh: true });
++          this.#wake(room, seat, text, { reply, offer, finish, direct: directId, files, steer, retriedAfresh: true });
+           return;
+         }
+         this.#logger?.warn?.(`rooms: ${seat.id} cannot be reached (${error.message})`);
+diff --git a/runtime/bridge/dsh-go-bridge/lib/native/hooks-runtime.js b/runtime/bridge/dsh-go-bridge/lib/native/hooks-runtime.js
+index 515944f..2805336 100644
+--- a/runtime/bridge/dsh-go-bridge/lib/native/hooks-runtime.js
++++ b/runtime/bridge/dsh-go-bridge/lib/native/hooks-runtime.js
+@@ -153,12 +153,13 @@ export class HooksRuntime {
+       return;
+     }
+     if (event.type === "turn/end") {
+-      const rawReason = event.data?.reason ?? event.data?.status;
++      const rawReason = event.data?.reason?.kind ?? event.data?.reason ?? event.data?.status;
+       const reason = rawReason === "stopped" || rawReason === "interrupted" ? "stopped"
+         : rawReason === "failed" || rawReason === "error" ? "failed"
+         : rawReason === "refused" ? "refused" : "completed";
+       const scope = { sessionId, backend: "dsh" };
+-      if (typeof event.turn === "string" || typeof event.turn === "number") scope.turnId = String(event.turn);
++      const turnId = event.data?.turn ?? event.turn;
++      if (typeof turnId === "string" || typeof turnId === "number") scope.turnId = String(turnId);
+       const usage = isPlainObject(event.data?.usage) ? {
+         ...(typeof event.data.usage.inputTokens === "number" ? { inputTokens: event.data.usage.inputTokens } : {}),
+         ...(typeof event.data.usage.outputTokens === "number" ? { outputTokens: event.data.usage.outputTokens } : {}),
+@@ -168,12 +169,22 @@ export class HooksRuntime {
+     }
+     if (event.type === "tool/result") {
+       if (event.data?.isSurfaceReplacement === true) return;
+-      const callId = event.data?.callId ?? event.data?.id;
++      // DSH 的 tool/result：callId 在 event.data.message.toolCallId（或 .source.callId），
++      // 不在 event.data 顶层；turn 在 event.data.turn。2026-12-21 修复：
++      // 之前取不到 callId/turnId，agent.toolDone 没有 scope.callId，App 的「正在进行」卡片
++      // 永远对不上完成事件，只能重启才消失。
++      const message = event.data?.message;
++      const callId = event.data?.callId ?? event.data?.id ?? message?.toolCallId ?? message?.source?.callId;
+       const toolName = typeof event.data?.name === "string" ? event.data.name : (typeof callId === "string" ? this.toolNames.get(callId) : undefined) ?? "unknown";
+       const scope = { sessionId, backend: "dsh" };
+       if (typeof callId === "string" && callId.length > 0 && callId.length <= 256) scope.callId = callId;
+-      if (typeof event.turn === "string" || typeof event.turn === "number") scope.turnId = String(event.turn);
+-      this.emitEvent("agent.toolDone", { scope, toolName: cleanLine(toolName).slice(0, 64), isError: event.data?.isError === true });
++      const turnId = event.data?.turn ?? event.turn;
++      if (typeof turnId === "string" || typeof turnId === "number") scope.turnId = String(turnId);
++      this.emitEvent("agent.toolDone", {
++        scope,
++        toolName: cleanLine(toolName).slice(0, 64),
++        isError: event.data?.isError === true || message?.isError === true,
++      });
+     }
+   }
+ 

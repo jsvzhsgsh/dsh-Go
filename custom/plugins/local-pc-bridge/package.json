@@ -1,0 +1,65 @@
+{
+  "name": "local-pc-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "lib/index.js",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "dsh": "^0.3.0-rc.2"
+  },
+  "dshGo": {
+    "v": 1,
+    "title": {
+      "zh": "电脑桥",
+      "en": "PC bridge"
+    },
+    "icon": "computer",
+    "contributes": {
+      "composer.strip": [
+        {
+          "id": "pc-status",
+          "icon": "computer",
+          "panel": "pc"
+        }
+      ],
+      "composer.actions": [
+        {
+          "id": "pc-check",
+          "label": {
+            "zh": "巡检",
+            "en": "Check"
+          },
+          "icon": "refresh"
+        },
+        {
+          "id": "pc-shot",
+          "label": {
+            "zh": "截图",
+            "en": "Shot"
+          },
+          "icon": "camera"
+        }
+      ],
+      "panels": [
+        {
+          "id": "pc",
+          "title": {
+            "zh": "电脑",
+            "en": "PC"
+          },
+          "icon": "computer",
+          "placement": [
+            "session.tab",
+            "features",
+            "chat.panel"
+          ]
+        }
+      ]
+    }
+  }
+}

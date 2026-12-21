@@ -10,6 +10,19 @@ const keyOf = session => PREFIX + session.id;
 const CALLS = 8;
 const textOf = content => (Array.isArray(content) ? content : []).filter(part => part.type === 'text').map(part => part.text).join('');
 
+/** Send one peer message to this DSH session as a queued turn or a running-turn steer. */
+async function promptPeer(controller, key, requestId, text, pictures, mode) {
+  const send = content => controller().prompt({
+    requestId, sessionId: key.slice(PREFIX.length), mode, content,
+  }, AbortSignal.timeout(60_000));
+  const words = { type: 'text', text };
+  if (pictures.length === 0) await send([words]);
+  else await send([words, ...pictures.map(({ name, mediaType, bytes }) => ({
+    type: 'image', mediaType, data: bytes.toString('base64'), name,
+  }))]).catch(() => send([words]));
+  return { accepted: true };
+}
+
 /** `getPeers` may open the hub; `wanted()` says whether there is anybody else to talk to. */
 export function mountDshPeer(ctx, { getPeers, wanted, skips = () => false, peerDefaults }) {
   let peers, numbered = 0;
@@ -182,6 +195,15 @@ export function mountDshPeer(ctx, { getPeers, wanted, skips = () => false, peerD
     if (!peers?.knows(key)) return;
     peers.alive(key);
     switch (event.type) {
+      case 'agent/inbox/spliced': {
+        // An admitted message is spliced before its user/message; a steer canceled
+        // before the next step never gets one, so take it here (same rpcId lookup).
+        for (const message of event.data.inserted ?? []) {
+          const rpcId = message.source?.rpcId;
+          if (rpcId) peers.took(key, rpcId);
+        }
+        return undefined;
+      }
       case 'turn/start': return peers.started(key);
       case 'user/message': return event.data.source?.kind === 'user' && event.data.source.rpcId ? peers.took(key, event.data.source.rpcId) : undefined;
       case 'assistant/message': return peers.said(key, textOf(event.data.message?.content));
@@ -280,14 +302,9 @@ export function mountDshPeer(ctx, { getPeers, wanted, skips = () => false, peerD
       return { effort: (agent ? describe(agent).effort : undefined) ?? desiredEfforts.get(key) ?? null };
     },
     // Pictures go as image parts. A model that cannot take them refuses the prompt: it is sent again as words,
-    // which name where the files are.
-    deliver: async (key, requestId, text, pictures = []) => {
-      const send = content => controller().prompt({ requestId, sessionId: key.slice(PREFIX.length), mode: 'queue', content }, AbortSignal.timeout(60_000));
-      const words = { type: 'text', text };
-      if (pictures.length === 0) await send([words]);
-      else await send([words, ...pictures.map(({ name, mediaType, bytes }) => ({ type: 'image', mediaType, data: bytes.toString('base64'), name }))]).catch(() => send([words]));
-      return { accepted: true };
-    },
+    // which name where the files are. A steer joins the running turn at its next step.
+    deliver: (key, requestId, text, pictures = []) => promptPeer(controller, key, requestId, text, pictures, 'queue'),
+    steer: (key, requestId, text, pictures = []) => promptPeer(controller, key, requestId, text, pictures, 'steer'),
     stop: key => controller().cancel({ sessionId: key.slice(PREFIX.length) }),
     // The person's answer to a request that is still held; one that is gone is nothing to complain about.
     answer: (key, askId, answer) => {

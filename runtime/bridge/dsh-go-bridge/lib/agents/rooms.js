@@ -278,7 +278,17 @@ export class Rooms {
       const room = this.#room(id);
       for (const { record, seat, handle, cwd } of list) {
         if (record) this.#take(room, record);
-        else if (room.seats.has(seat)) Object.assign(room.seats.get(seat), handle ? { handle, at: cwd } : { handle: undefined, at: undefined });
+        else if (room.seats.has(seat)) {
+          const target = room.seats.get(seat);
+          if (handle) {
+            // A restart forgets which live session holds a seat: keep the persisted handle as its key
+            // so that session's room calls still find the seat before the next room wake re-binds it.
+            Object.assign(target, { handle, at: cwd, lost: false });
+            if (target.node === this.#self && !target.key && this.#peers.describe(handle)) target.key = handle;
+          } else {
+            Object.assign(target, { handle: undefined, at: undefined });
+          }
+        }
       }
       if (room.log.deleted) {
         for (const seat of room.seats.values()) Object.assign(seat, { key: undefined, handle: undefined, at: undefined });
@@ -721,14 +731,14 @@ export class Rooms {
         this.#tell(room, seat, id);
         this.#wake(room, seat, to.length > 0
           ? `The person says to you in ${this.#address(room)}:\n\n${say}${this.#filesNote(room, files)}\n\nWhat you say last goes back to the person.`
-          : `The person says to everybody in ${this.#address(room)}:\n\n${say}${this.#filesNote(room, files)}\n\nIf it is for you, act on it, and what you say last goes back to the person. If it is not, say only PASS.`, { reply: true, direct: id, files });
+          : `The person says to everybody in ${this.#address(room)}:\n\n${say}${this.#filesNote(room, files)}\n\nIf it is for you, act on it, and what you say last goes back to the person. If it is not, say only PASS.`, { reply: true, direct: id, files, steer: true });
       }
     }
     if (by !== YOU && say && !kind && to.length > 0) {
       for (const seat of mine) {
         if (!to.includes(seat.id) || seat.id === by) continue;
         this.#tell(room, seat, id);
-        this.#wake(room, seat, `${by} says to you in ${this.#address(room)}:\n\n${say}\n\nIf it needs an answer, reply in ${this.#address(room)} or send to ${this.#address(room)}/${by}; otherwise say only PASS.`, { direct: id });
+        this.#wake(room, seat, `${by} says to you in ${this.#address(room)}:\n\n${say}\n\nIf it needs an answer, reply in ${this.#address(room)} or send to ${this.#address(room)}/${by}; otherwise say only PASS.`, { direct: id, steer: true });
       }
     }
     if (taskId) {
@@ -1055,6 +1065,7 @@ export class Rooms {
         offer: wake.offer,
         finish: wake.finish,
         direct: wake.direct,
+        steer: wake.steer === true,
         files: wake.files,
         retriedAfresh: true,
       });
@@ -1197,7 +1208,7 @@ export class Rooms {
 
   #seatOf(room, key) {
     if (key?.startsWith(`room/${room.id}/`)) return findSeat(room.seats, key.slice(room.id.length + 6));
-    return key === undefined ? undefined : [...room.seats.values()].find(seat => seat.key === key);
+    return key === undefined ? undefined : [...room.seats.values()].find(seat => seat.key === key || (seat.key === undefined && seat.handle === key));
   }
 
   #seatsOf(key, preferredRoom) {
@@ -1285,7 +1296,7 @@ export class Rooms {
 
   // ── keeping it going ───────────────────────────────────────────────────────
 
-  #wake(room, seat, text, { reply = false, offer, finish, direct, files, retriedAfresh = false } = {}) {
+  #wake(room, seat, text, { reply = false, offer, finish, direct, files, steer = false, retriedAfresh = false } = {}) {
     if (this.#disposed || room.log.paused || room.log.deleted || !room.seats.has(seat.id)) return;
     if (room.ctx.spent >= BUDGET) {
       this.#pause(room, seat.id);
@@ -1295,7 +1306,7 @@ export class Rooms {
     room.ctx.spent += 1;
     const directId = direct ?? seat.direct;
     if (direct === undefined) seat.direct = undefined;
-    if (seat.node !== this.#self) return void this.#toHost(room, seat.node, { wake: { seat: seat.id, text, reply, offer, finish } });
+    if (seat.node !== this.#self) return void this.#toHost(room, seat.node, { wake: { seat: seat.id, text, reply, offer, finish, ...(steer ? { steer: true } : {}) } });
     const { haltSeq } = room;
     const seatSeq = seat.rebindSeq ?? 0;
     const halted = () => this.#disposed || room.log.deleted || room.seats.get(seat.id) !== seat || (seat.rebindSeq ?? 0) !== seatSeq || room.haltSeq !== haltSeq || room.log.paused;
@@ -1336,6 +1347,7 @@ export class Rooms {
           offer,
           direct: directId,
           files,
+          ...(steer ? { steer: true } : {}),
           retriedAfresh,
           ...(finish ? { finish } : {}),
           images,
@@ -1350,7 +1362,7 @@ export class Rooms {
           this.#logger?.warn?.(`rooms: ${seat.id} session could not be opened (${error.message}); opening fresh session`);
           this.#unbind(room, seat, { markLost: true });
           room.ctx.spent = Math.max(0, room.ctx.spent - 1);
-          this.#wake(room, seat, text, { reply, offer, finish, direct: directId, files, retriedAfresh: true });
+          this.#wake(room, seat, text, { reply, offer, finish, direct: directId, files, steer, retriedAfresh: true });
           return;
         }
         this.#logger?.warn?.(`rooms: ${seat.id} cannot be reached (${error.message})`);
